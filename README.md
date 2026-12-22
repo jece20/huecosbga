@@ -30,7 +30,7 @@ Mapa ciudadano para registrar, consultar y gestionar daños viales en Bucaramang
 
 - **Backend:** Supabase conectado al proyecto `nkwzoiyzpgodlqaxnlvt`.
 - **Edge Function:** `submit-report` desplegada; valida el envío y sube las fotos desde el servidor.
-- **Base de datos:** el usuario confirmó que las migraciones `0001` a `0005` se ejecutaron. Las migraciones `0006` y `0007` se añadieron después; confirmar su aplicación en el SQL Editor antes de depender de ellas en otro entorno.
+- **Base de datos:** el usuario confirmó que las migraciones `0001` a `0005` se ejecutaron. Las migraciones `0006` y `0007` se añadieron después; confirmar su aplicación en el SQL Editor antes de depender de ellas en otro entorno. El diagnóstico confirmó que `spatial_ref_sys` y `st_estimatedextent` pertenecen al rol administrador de la extensión `supabase_admin`; no cambiar su propiedad ni alterar esos objetos sin un procedimiento soportado por Supabase.
 - **Interfaz:** el trabajo actual de carrusel y galería está en el código local y requiere validación en el navegador.
 - **Hosting web:** todavía no hay despliegue confirmado en Vercel.
 - **Automatización:** `.github/workflows/ci-cd.yml` valida pull requests y pushes a `main`; el despliegue de producción a Vercel se habilita al configurar sus credenciales en GitHub.
@@ -109,8 +109,65 @@ Para una instalación nueva, ejecutar los archivos de `supabase/migrations` en o
 | `0005_neighborhoods_guest_limits_and_moderation.sql` | Barrio/dirección, cuota de invitados y vista administrativa |
 | `0006_restore_report_photos_and_admin_permissions.sql` | Reafirma permisos del administrador y configuración de Storage |
 | `0007_public_report_photos.sql` | Expone las rutas de imágenes de reportes públicos, incluidos los pendientes |
+| `0008_harden_views_and_spatial_rpcs.sql` | Activa las vistas `security_invoker`, define RLS de lectura pública explícita y revoca RPCs PostGIS no usados |
 
 En un proyecto existente, revisar qué migraciones se aplicaron antes de ejecutar SQL. Las migraciones `0006` y `0007` son cambios posteriores al estado `0001`–`0005` confirmado por el usuario.
+
+## Seguridad y Security Advisor
+
+### Dictamen actual
+
+**Estado: adecuado para pruebas controladas del MVP, pero todavía no se debe declarar listo para producción ni “100 % seguro”.** El diseño aplica separación de roles, RLS en tablas de la aplicación y escritura de reportes mediada por una función. Aun así, el último Security Advisor compartido mantiene un error y varias advertencias en objetos administrados por PostGIS/Auth. No se debe confundir un build correcto o un Health Advisor limpio con una aprobación de seguridad.
+
+El intento de migración que recibió `must be owner of table spatial_ref_sys` falló porque los objetos PostGIS pertenecen a `supabase_admin`; no se cambiaron sus propietarios y no se ejecutó una migración 0009. No volver a intentar alterar esos objetos directamente.
+
+### Controles implementados en el diseño
+
+- **RLS en `reports`, `cities` y `admin_users`:** la base filtra filas por rol y política; la interfaz no es la barrera de seguridad.
+- **Consulta pública controlada:** el historial se sirve mediante `public_reports`. El último Advisor compartido ya no reportaba las vistas `public_reports` ni `admin_reports` como `SECURITY DEFINER`; verificarlo nuevamente tras cada cambio de esquema.
+- **Administración:** la lectura completa y la actualización de estado se condicionan a que `auth.uid()` esté autorizado en `admin_users`. Los privilegios de escritura se limitan a `status` y `repaired_at`.
+- **Creación de reportes:** el cliente llama a `submit-report`. La función valida sesión, ubicación, categoría, barrio, dirección y fotos; usa la RPC `submit_report`, limitada a `service_role`, para crear el registro.
+- **Archivos:** la función sube JPEG al bucket `report-photos`; no hay permiso de carga anónima directa definido por las migraciones posteriores.
+- **Secretos:** `service_role` se usa desde el entorno de la Edge Function y no debe exponerse en React, Vercel client-side variables, GitHub ni README.
+- **Validación automatizada disponible:** CI ejecuta `npm ci` y `npm run build`; no es un escaneo de seguridad ni una suite de pruebas de autorización.
+
+### Hallazgos remotos que siguen abiertos
+
+Estado basado en el Security Advisor y el diagnóstico SQL compartidos el 2026-12-22; volver a consultar el panel para conocer el estado actual:
+
+| Hallazgo observado | Lectura del resultado | Estado |
+| --- | --- | --- |
+| `public.spatial_ref_sys` sin RLS | Tabla de referencia de coordenadas de PostGIS, no tabla de reportes. `anon` y `authenticated` tenían SELECT; RLS aparecía desactivado. | Abierto. El dueño es `supabase_admin`; no alterar directamente. Pedir a Supabase el procedimiento soportado. |
+| Tres firmas de `public.st_estimatedextent` ejecutables por `anon` y `authenticated` | Funciones SECURITY DEFINER de PostGIS; el diagnóstico confirmó `EXECUTE = true` para ambos roles. La aplicación no las usa. | Abierto. El dueño es `supabase_admin`; un `REVOKE` desde el rol actual no se ha verificado y no debe afirmarse como aplicado. Consultar a Supabase. |
+| PostGIS instalado en `public` | Configuración de esquema de una extensión administrada; no demuestra por sí sola acceso a datos de reportes. | Advertencia abierta. No mover ni reinstalar sin procedimiento y pruebas aprobados por Supabase. |
+| Protección de contraseñas filtradas desactivada | Protección de Supabase Auth contra contraseñas comprometidas. | Activar en Dashboard → Authentication → Security / Password Security, si está disponible en el plan. |
+
+Estos resultados no demuestran que los reportes hayan sido modificados o perdidos. Sí significan que el Security Advisor no está limpio y que ciertos objetos de PostGIS siguen expuestos a los roles de API según el diagnóstico. Hasta obtener una vía soportada para corregirlos, registrar la limitación y evitar anunciar el backend como auditado o certificado.
+
+### Riesgos de producto y mitigaciones pendientes
+
+- **Fotos públicas por decisión de producto:** el bucket es público y las imágenes de reportes visibles pueden descargarse sin iniciar sesión. No subir rostros, placas ni información sensible; definir moderación y tratamiento de datos personales antes de difusión.
+- **Límite de invitado por `device_id`:** reduce abuso casual, pero se puede evadir cambiando o borrando el identificador. No equivale a CAPTCHA, limitación por IP ni rate limiting robusto.
+- **Autenticación administrativa:** la cuenta debe tener contraseña única y fuerte; habilitar protección de contraseñas filtradas y MFA si el plan/configuración lo permite.
+- **Cobertura geográfica:** el polígono inicial de Bucaramanga es aproximado y no debe utilizarse como validación oficial de jurisdicción.
+- **Supply chain y CI:** el workflow usa Actions referenciadas por tags (`@v4`) y solo compila; falta evaluar pinning por SHA, actualización automatizada y análisis de dependencias.
+- **Verificación del entorno:** no se han ejecutado pruebas automatizadas de RLS con roles `anon`, `authenticated` administrador/no administrador ni pruebas de penetración independientes.
+
+### Migración 0008 y verificación real
+
+El archivo `0008_harden_views_and_spatial_rpcs.sql` contiene cambios para:
+
+- Cambia `public_reports` y `admin_reports` a `security_invoker = true`, así Postgres aplica los permisos y RLS de quien consulta.
+- Añade una política explícita para lectura pública de reportes visibles (`pendiente`, `publicado`, `en_cuadrilla`, `reparado`); rechazados continúan excluidos.
+- Revoca lectura general de la tabla base `reports` y otorga solo las columnas requeridas por las vistas. `ai_verdict`, `device_id` y `reporter_id` no se exponen.
+- Conserva la lectura y gestión administrativa con las políticas limitadas por `admin_users`.
+- Incluye intentos de revocar `st_estimatedextent`, pero el diagnóstico posterior confirmó que la ejecución sigue permitida y los objetos pertenecen a `supabase_admin`; esa parte **no está corregida**.
+
+El último Advisor compartido ya no mostraba los avisos de las dos vistas, pero no se ha verificado directamente la definición y privilegios actuales de cada vista en la base. Por tanto, registrar esa reducción de avisos como evidencia del Advisor, no como una auditoría integral. Las instrucciones sobre permisos de `st_estimatedextent` en `0008` no deben considerarse efectivas.
+
+La migración `0008` modifica vistas, políticas y privilegios; no pretende cambiar datos. En el proyecto remoto se debe mantener registro de qué scripts se ejecutaron y del resultado. No ejecutar scripts PostGIS que fallen por falta de propiedad ni repetir migraciones con `ALTER TABLE`/`CREATE TRIGGER` sin confirmar primero su estado.
+
+El código de `submit_report` usa `SECURITY DEFINER` de forma intencional para la creación controlada vía Edge Function y las migraciones revocan permisos de `anon`/`authenticated` y conceden ejecución a `service_role`. Confirmar los privilegios efectivos en producción antes de considerar este control verificado. Nunca conceder esta función al cliente.
 
 ### Edge Function
 
